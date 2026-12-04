@@ -1082,10 +1082,18 @@
   });
 
   /* ------------------------------------------------------------------------
-     10. Interactive Latent Diffusion / Manifold Field Canvas (Hero)
+     10. Hybrid LLM × Diffusion Phrase-Completion Studio (Hero)
+         Shows a meaningful LLM context prompt on the left, sends cross-attention
+         beams across the bridge, and slowly denoises the final answer word
+         (starting with "Hi, I am" -> "Abhishek", plus 4 more phrases & custom words!)
      ------------------------------------------------------------------------ */
   const latentCanvas = document.getElementById('latent-canvas');
-  const heroSection = document.getElementById('about');
+  const hybridStage = document.getElementById('hybrid-stage');
+  const tokenStreamEl = document.getElementById('token-stream');
+  const tSlider = document.getElementById('diffusion-t-slider');
+  const promptForm = document.getElementById('prompt-form');
+  const promptInput = document.getElementById('prompt-input');
+  const phraseBtns = Array.from(document.querySelectorAll('[data-phrase-id]'));
   const denoiseBtn = document.getElementById('canvas-denoise-btn');
   const pauseBtn = document.getElementById('canvas-pause-btn');
   const pauseLabel = document.getElementById('canvas-pause-label');
@@ -1093,22 +1101,206 @@
 
   if (latentCanvas && latentCanvas.getContext) {
     const ctx = latentCanvas.getContext('2d');
+    const offscreen = document.createElement('canvas');
+    const offCtx = offscreen.getContext('2d');
     const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
     let width = 0;
     let height = 0;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let paused = prefersReduced;
     let mouse = { x: -9999, y: -9999, active: false };
 
-    // Diffusion phase machine: 'ambient' | 'noising' | 'denoising' | 'settled'
+    const PHRASES = {
+      intro: {
+        id: 'intro',
+        context: ['Hi,', 'I', 'am'],
+        target: 'Abhishek'
+      },
+      deepmind: {
+        id: 'deepmind',
+        context: ['Building', 'frontier', 'models', 'at'],
+        target: 'DeepMind'
+      },
+      gemini: {
+        id: 'gemini',
+        context: ['Post-training', 'capabilities', 'for'],
+        target: 'Gemini'
+      },
+      nanobanana: {
+        id: 'nanobanana',
+        context: ['Post-training', 'co-lead', 'for'],
+        target: 'Nano Banana'
+      },
+      neon: {
+        id: 'neon',
+        context: ['Core-contributor', 'for'],
+        target: 'Neon'
+      }
+    };
+
+    let activePhraseId = 'intro';
+    let activeContextWords = PHRASES.intro.context;
+    let activeTargetWord = PHRASES.intro.target;
+    let hoveredContextIdx = -1;
+    let lockedContextIdx = -1;
+    let tokenAnchors = [];
+    let decodeTimers = [];
+
+    // Phase machine: 'context' | 'attention' | 'denoising' | 'ambient' | 'manual'
     let phase = 'ambient';
     let phaseStart = 0;
-    let rippleProgress = 0;
-    let noiseLevel = 0;
+    let currentT = 1.0;
     let lastTimestamp = 0;
 
-    const PARTICLE_COUNT = 112;
-    const particles = [];
+    const MAX_PARTICLES = 480;
+    let particles = [];
+    let sliceGroups = [];
+    let textRenderMeta = { font: '', x: 0, y: 0, word: '' };
+
+    function isMobileStage() {
+      return width <= 700;
+    }
+
+    function getDiffusionBox() {
+      if (isMobileStage()) {
+        return {
+          minX: width * 0.06,
+          maxX: width * 0.94,
+          minY: height * 0.38,
+          maxY: height * 0.94,
+          cx: width * 0.5,
+          cy: height * 0.67
+        };
+      }
+      return {
+        minX: width * 0.45,
+        maxX: width * 0.96,
+        minY: height * 0.16,
+        maxY: height * 0.92,
+        cx: width * 0.705,
+        cy: height * 0.55
+      };
+    }
+
+    function hashString(str) {
+      let h = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return Math.abs(h >>> 0);
+    }
+
+    function makePrng(seed) {
+      let s = (seed || 1) >>> 0;
+      return () => {
+        s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+    }
+
+    function gaussianRand(rand) {
+      let u = rand();
+      let v = rand();
+      if (u < 1e-6) u = 1e-6;
+      return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+    }
+
+    function sampleTargetWordParticles(word, contextCount) {
+      const box = getDiffusionBox();
+      const boxW = Math.max(160, Math.floor(box.maxX - box.minX));
+      const boxH = Math.max(110, Math.floor(box.maxY - box.minY));
+
+      offscreen.width = boxW;
+      offscreen.height = boxH;
+      offCtx.clearRect(0, 0, boxW, boxH);
+
+      let fontSize = Math.min(92, Math.floor(boxH * 0.64));
+      const fontStack = `'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+      offCtx.textAlign = 'left';
+      offCtx.textBaseline = 'middle';
+
+      while (fontSize > 24) {
+        offCtx.font = `800 ${fontSize}px ${fontStack}`;
+        if (offCtx.measureText(word).width <= boxW * 0.88) break;
+        fontSize -= 2;
+      }
+
+      const totalW = offCtx.measureText(word).width;
+      const startX = (boxW - totalW) * 0.5;
+      const midY = boxH * 0.52;
+
+      offCtx.fillStyle = '#000000';
+      offCtx.fillText(word, startX, midY);
+
+      textRenderMeta = {
+        font: `800 ${fontSize}px ${fontStack}`,
+        x: box.minX + startX,
+        y: box.minY + midY,
+        word
+      };
+
+      const imgData = offCtx.getImageData(0, 0, boxW, boxH).data;
+      const step = fontSize >= 56 ? 3 : 2;
+      const rawPoints = [];
+
+      for (let py = 0; py < boxH; py += step) {
+        for (let px = 0; px < boxW; px += step) {
+          const alpha = imgData[(py * boxW + px) * 4 + 3];
+          if (alpha > 110) {
+            const normX = totalW > 0 ? Math.max(0, Math.min(0.999, (px - startX) / totalW)) : 0.5;
+            rawPoints.push({
+              tx: box.minX + px,
+              ty: box.minY + py,
+              normX
+            });
+          }
+        }
+      }
+
+      const rand = makePrng(hashString(word.toLowerCase()) ^ (boxW * 31));
+      for (let i = rawPoints.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = rawPoints[i];
+        rawPoints[i] = rawPoints[j];
+        rawPoints[j] = tmp;
+      }
+
+      const selected = rawPoints.slice(0, MAX_PARTICLES);
+      const spreadX = boxW * 0.34;
+      const spreadY = boxH * 0.36;
+      const numSlices = Math.max(1, contextCount);
+
+      particles = [];
+      sliceGroups = Array.from({ length: numSlices }, () => []);
+
+      selected.forEach((pt, idx) => {
+        const nx = box.cx + gaussianRand(rand) * spreadX;
+        const ny = box.cy + gaussianRand(rand) * spreadY;
+        const clampedNX = Math.max(box.minX + 6, Math.min(box.maxX - 6, nx));
+        const clampedNY = Math.max(box.minY + 6, Math.min(box.maxY - 6, ny));
+        const sliceIdx = Math.min(numSlices - 1, Math.floor(pt.normX * numSlices));
+
+        const p = {
+          index: idx,
+          tx: pt.tx,
+          ty: pt.ty,
+          normX: pt.normX,
+          noiseX: clampedNX,
+          noiseY: clampedNY,
+          x: clampedNX,
+          y: clampedNY,
+          sliceIdx,
+          stagger: pt.normX * 0.16,
+          swirl: (idx % 2 === 0 ? 1 : -1) * (10 + (idx % 5) * 4.5),
+          r: fontSize >= 56 ? (1.85 + (idx % 3) * 0.32) : (1.55 + (idx % 3) * 0.25),
+          trail: []
+        };
+        particles.push(p);
+        sliceGroups[sliceIdx].push(p);
+      });
+    }
 
     function resizeCanvas() {
       const rect = latentCanvas.parentElement.getBoundingClientRect();
@@ -1117,287 +1309,369 @@
       latentCanvas.width = Math.floor(width * dpr);
       latentCanvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (activeTargetWord) {
+        sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+      }
+      measureTokenAnchors();
     }
 
-    function computeManifoldPoint(p, t, cx, cy, scale) {
-      // Elegant 3-lobe harmonic rose + concentric latent rings
-      const theta = p.angle + t * 0.00032 * p.orbitDir;
-      if (p.cluster === 0) {
-        // Outer harmonic flower contour
-        const r = scale * (0.37 + 0.085 * Math.cos(3 * theta));
-        return { x: cx + Math.cos(theta) * r * 1.12, y: cy + Math.sin(theta) * r * 0.88 };
-      } else if (p.cluster === 1) {
-        // Middle rotated harmonic lobe
-        const r = scale * (0.23 + 0.055 * Math.sin(3 * theta));
-        return { x: cx + Math.cos(theta) * r * 1.08, y: cy + Math.sin(theta) * r * 0.92 };
-      }
-      // Inner compact latent core
-      const r = scale * 0.115;
-      return { x: cx + Math.cos(theta * 1.4) * r, y: cy + Math.sin(theta * 1.4) * r };
-    }
-
-    function seedParticles() {
-      particles.length = 0;
-      const w = width || 1100;
-      const h = height || 560;
-      for (let i = 0; i < PARTICLE_COUNT; i++) {
-        const cluster = i < 54 ? 0 : (i < 92 ? 1 : 2);
-        const angle = (i / PARTICLE_COUNT) * Math.PI * 2 + (cluster * 0.7);
-        particles.push({
-          x: Math.random() * w,
-          y: Math.random() * h,
-          vx: (Math.random() - 0.5) * 0.9,
-          vy: (Math.random() - 0.5) * 0.9,
-          r: cluster === 2 ? 3.2 : (2.1 + (i % 4) * 0.55),
-          cluster,
-          angle,
-          orbitDir: cluster === 1 ? -1 : 1,
-          trail: []
-        });
-      }
+    function measureTokenAnchors() {
+      if (!tokenStreamEl || !latentCanvas) return;
+      const canvasRect = latentCanvas.getBoundingClientRect();
+      const mobile = isMobileStage();
+      const chips = Array.from(tokenStreamEl.querySelectorAll('.token-chip[data-ctx-idx]'));
+      tokenAnchors = chips.map((chip) => {
+        const r = chip.getBoundingClientRect();
+        return {
+          x: mobile ? (r.left + r.width / 2 - canvasRect.left) : (r.right - canvasRect.left),
+          y: mobile ? (r.bottom - canvasRect.top) : (r.top + r.height / 2 - canvasRect.top),
+          ctxIdx: Number(chip.dataset.ctxIdx || 0),
+          cluster: Number(chip.dataset.cluster || 0)
+        };
+      });
     }
 
     function getPalette() {
       const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
       if (isDark) {
         return {
-          c0: '96, 165, 250',   // luminous sky blue
-          c1: '165, 180, 252',  // soft indigo
-          c2: '251, 191, 36',   // warm amber gold
-          guide: '96, 165, 250'
+          stops: [[96, 165, 250], [165, 180, 252], [251, 191, 36]],
+          c: ['96, 165, 250', '165, 180, 252', '251, 191, 36', '45, 212, 191'],
+          guide: '148, 163, 184',
+          ink: '243, 244, 246'
         };
       }
       return {
-        c0: '29, 78, 216',      // deep editorial cobalt
-        c1: '79, 70, 229',      // crisp indigo
-        c2: '217, 119, 6',      // warm gold accent
-        guide: '29, 78, 216'
+        stops: [[29, 78, 216], [79, 70, 229], [217, 119, 6]],
+        c: ['29, 78, 216', '79, 70, 229', '217, 119, 6', '13, 148, 136'],
+        guide: '100, 116, 139',
+        ink: '22, 22, 20'
       };
     }
 
-    function setCanvasStatus(text) {
-      if (canvasStatus && canvasStatus.textContent !== text) {
-        canvasStatus.textContent = text;
+    // Smooth cohesive gradient across the denoised answer word
+    function gradientColorAt(pal, normX) {
+      const s = pal.stops;
+      let a, b, u;
+      if (normX < 0.55) {
+        a = s[0]; b = s[1]; u = normX / 0.55;
+      } else {
+        a = s[1]; b = s[2]; u = (normX - 0.55) / 0.45;
+      }
+      const r = Math.round(a[0] + (b[0] - a[0]) * u);
+      const g = Math.round(a[1] + (b[1] - a[1]) * u);
+      const bl = Math.round(a[2] + (b[2] - a[2]) * u);
+      return `${r}, ${g}, ${bl}`;
+    }
+
+    function updateTReadout(tVal) {
+      if (canvasStatus) {
+        canvasStatus.textContent = `t = ${tVal.toFixed(2)}`;
+      }
+      if (tSlider && document.activeElement !== tSlider) {
+        tSlider.value = String(Math.round(tVal * 100));
       }
     }
 
-    function triggerDenoiseCycle(now) {
+    function clearDecodeTimers() {
+      decodeTimers.forEach((id) => clearTimeout(id));
+      decodeTimers = [];
+    }
+
+    function renderContextPrompt(words, instant) {
+      if (!tokenStreamEl) return;
+      clearDecodeTimers();
+      tokenStreamEl.innerHTML = '';
+      lockedContextIdx = -1;
+      hoveredContextIdx = -1;
+
+      const appendChip = (word, idx) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'token-chip';
+        chip.dataset.ctxIdx = String(idx);
+        chip.dataset.cluster = String(idx % 4);
+        chip.textContent = word;
+        chip.title = `Hover or click to inspect cross-attention from "${word}"`;
+
+        chip.addEventListener('mouseenter', () => {
+          hoveredContextIdx = idx;
+          measureTokenAnchors();
+        });
+        chip.addEventListener('mouseleave', () => {
+          hoveredContextIdx = -1;
+        });
+        chip.addEventListener('click', () => {
+          lockedContextIdx = lockedContextIdx === idx ? -1 : idx;
+          tokenStreamEl.querySelectorAll('.token-chip[data-ctx-idx]').forEach((c) => {
+            c.classList.toggle('attending', lockedContextIdx !== -1 && Number(c.dataset.ctxIdx) === lockedContextIdx);
+          });
+          measureTokenAnchors();
+        });
+        tokenStreamEl.appendChild(chip);
+      };
+
+      const appendNextSlot = () => {
+        const slot = document.createElement('span');
+        slot.className = 'token-chip next-slot';
+        slot.textContent = '[ next → ]';
+        tokenStreamEl.appendChild(slot);
+      };
+
+      if (instant) {
+        words.forEach((w, idx) => appendChip(w, idx));
+        appendNextSlot();
+        measureTokenAnchors();
+        return;
+      }
+
+      words.forEach((w, idx) => {
+        const id = setTimeout(() => {
+          appendChip(w, idx);
+          measureTokenAnchors();
+          if (idx === words.length - 1) {
+            const id2 = setTimeout(() => {
+              appendNextSlot();
+              measureTokenAnchors();
+            }, 130);
+            decodeTimers.push(id2);
+          }
+        }, idx * 140);
+        decodeTimers.push(id);
+      });
+    }
+
+    function startPhraseCompletion(phraseId, customWord) {
       if (paused) {
         paused = false;
         if (pauseLabel) pauseLabel.textContent = 'Pause';
         pauseBtn?.setAttribute('aria-pressed', 'false');
         requestAnimationFrame(drawFrame);
       }
-      phase = 'noising';
-      phaseStart = now || performance.now();
-      rippleProgress = 0.01;
-      noiseLevel = 1.0;
 
-      // Forward diffusion kick: inject visible Gaussian scatter
-      const cx = width * 0.74;
-      const cy = height * 0.48;
-      particles.forEach((p) => {
-        const angle = Math.atan2(p.y - cy, p.x - cx) + (Math.random() - 0.5) * 1.4;
-        const speed = 4.5 + Math.random() * 8.5;
-        p.vx = Math.cos(angle) * speed;
-        p.vy = Math.sin(angle) * speed;
-        p.trail = [];
-      });
-      setCanvasStatus('Forward noise · t = 1.00');
+      if (customWord && customWord.trim()) {
+        activePhraseId = 'custom';
+        activeContextWords = ['Denoising', 'custom', 'word'];
+        activeTargetWord = customWord.trim().replace(/\s+/g, ' ').slice(0, 18);
+        phraseBtns.forEach((b) => b.classList.remove('active'));
+      } else {
+        const item = PHRASES[phraseId] || PHRASES.intro;
+        activePhraseId = item.id;
+        activeContextWords = item.context;
+        activeTargetWord = item.target;
+        phraseBtns.forEach((b) => b.classList.toggle('active', b.dataset.phraseId === activePhraseId));
+      }
+
+      sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+      currentT = 1.0;
+      phase = 'context';
+      phaseStart = 0;
+      updateTReadout(1.0);
+      renderContextPrompt(activeContextWords, false);
     }
 
-    function drawManifoldGuide(cx, cy, scale, pal, emphasis) {
-      const alpha = 0.075 + emphasis * 0.16;
+    function cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, u) {
+      const m = 1 - u;
+      return {
+        x: m * m * m * x0 + 3 * m * m * u * x1 + 3 * m * u * u * x2 + u * u * u * x3,
+        y: m * m * m * y0 + 3 * m * m * u * y1 + 3 * m * u * u * y2 + u * u * u * y3
+      };
+    }
+
+    function drawCrossAttentionBeams(pal, tMs, beamStrength, showPackets) {
+      if (tokenAnchors.length === 0 || beamStrength <= 0.01) return;
+      const focus = hoveredContextIdx !== -1 ? hoveredContextIdx : lockedContextIdx;
+      const mobile = isMobileStage();
+
       ctx.save();
-      ctx.strokeStyle = `rgba(${pal.guide}, ${alpha.toFixed(3)})`;
-      ctx.lineWidth = 1.1;
-      ctx.setLineDash([4, 6]);
+      tokenAnchors.forEach((anchor, aIdx) => {
+        const group = sliceGroups[anchor.ctxIdx] || particles;
+        if (!group || group.length === 0) return;
 
-      // Outer harmonic rose guide curve
-      ctx.beginPath();
-      for (let s = 0; s <= 96; s++) {
-        const th = (s / 96) * Math.PI * 2;
-        const r = scale * (0.37 + 0.085 * Math.cos(3 * th));
-        const gx = cx + Math.cos(th) * r * 1.12;
-        const gy = cy + Math.sin(th) * r * 0.88;
-        if (s === 0) ctx.moveTo(gx, gy);
-        else ctx.lineTo(gx, gy);
-      }
-      ctx.closePath();
-      ctx.stroke();
+        const isHighlighted = focus !== -1 && focus === anchor.ctxIdx;
+        const isDimmed = focus !== -1 && focus !== anchor.ctxIdx;
+        const rgb = pal.c[anchor.cluster % pal.c.length];
 
-      // Inner guide circle
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, scale * 0.23 * 1.08, scale * 0.23 * 0.92, 0, 0, Math.PI * 2);
-      ctx.stroke();
+        const beamCount = 3;
+        for (let b = 0; b < beamCount; b++) {
+          const pIdx = Math.floor(((b + 0.5) / beamCount) * group.length);
+          const p = group[pIdx];
+          if (!p) continue;
+
+          const x0 = anchor.x;
+          const y0 = anchor.y;
+          const x3 = p.x;
+          const y3 = p.y;
+
+          let x1, y1, x2, y2;
+          if (mobile) {
+            const dy = (y3 - y0) * 0.52;
+            x1 = x0; y1 = y0 + dy;
+            x2 = x3; y2 = y3 - dy;
+          } else {
+            const dx = (x3 - x0) * 0.46;
+            x1 = x0 + dx; y1 = y0;
+            x2 = x3 - dx * 0.68; y2 = y3;
+          }
+
+          const alpha = (isHighlighted ? 0.56 : (isDimmed ? 0.04 : 0.25)) * beamStrength;
+          ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = isHighlighted ? 1.65 : 1.0;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+          ctx.stroke();
+
+          if (showPackets && !isDimmed) {
+            const speed = isHighlighted ? 0.0011 : 0.00072;
+            const pulseU = ((tMs * speed) + aIdx * 0.27 + b * 0.23) % 1;
+            const pt = cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, pulseU);
+            const pAlpha = Math.sin(pulseU * Math.PI) * (isHighlighted ? 0.98 : 0.82) * beamStrength;
+
+            ctx.fillStyle = `rgba(${rgb}, ${(pAlpha * 0.34).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, isHighlighted ? 5.6 : 4.1, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, pAlpha).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, isHighlighted ? 2.4 : 1.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      });
       ctx.restore();
     }
 
-    function drawFrame(t) {
-      lastTimestamp = t;
+    function drawFrame(now) {
+      lastTimestamp = now;
       ctx.clearRect(0, 0, width, height);
       const pal = getPalette();
-      const cx = width * 0.75;
-      const cy = height * 0.48;
-      const scale = Math.min(width, height) * 0.92;
 
-      // Update diffusion state machine
-      let manifoldPull = 0.008;
-      let guideEmphasis = 0.15;
+      if (phaseStart === 0 && (phase === 'context' || phase === 'attention' || phase === 'denoising')) {
+        phaseStart = now;
+      }
+
+      let beamStrength = 0.4;
+      let showPackets = true;
 
       if (!paused) {
-        if (phase === 'noising') {
-          const elapsed = t - phaseStart;
-          const progress = Math.min(1, elapsed / 680);
-          noiseLevel = progress;
-          rippleProgress = progress;
-          manifoldPull = 0;
-          guideEmphasis = 0.08;
-          setCanvasStatus(`Forward noise · t = ${progress.toFixed(2)}`);
-          if (progress >= 1) {
+        if (phase === 'context') {
+          const elapsed = Math.max(0, now - phaseStart);
+          currentT = 1.0;
+          beamStrength = 0.35 + Math.min(0.65, elapsed / 680);
+          updateTReadout(1.0);
+          if (elapsed >= 680) {
+            phase = 'attention';
+            phaseStart = now;
+            measureTokenAnchors();
+          }
+        } else if (phase === 'attention') {
+          const elapsed = Math.max(0, now - phaseStart);
+          const p = Math.min(1, elapsed / 550);
+          currentT = 1.0 - p * 0.06;
+          beamStrength = 1.0;
+          updateTReadout(currentT);
+          if (elapsed >= 550) {
             phase = 'denoising';
-            phaseStart = t;
+            phaseStart = now;
           }
         } else if (phase === 'denoising') {
-          const elapsed = t - phaseStart;
-          const progress = Math.min(1, elapsed / 3800);
-          const remainingNoise = Math.max(0, 1 - progress);
-          noiseLevel = remainingNoise;
-          manifoldPull = 0.045 + progress * 0.095;
-          guideEmphasis = 0.35 + progress * 0.65;
-          setCanvasStatus(`Denoising · t = ${remainingNoise.toFixed(2)}`);
-          if (progress >= 1) {
-            phase = 'settled';
-            phaseStart = t;
-            setCanvasStatus('Manifold converged · t = 0.00');
-          }
-        } else if (phase === 'settled') {
-          const elapsed = t - phaseStart;
-          manifoldPull = 0.075;
-          guideEmphasis = 0.85 - Math.min(0.55, elapsed / 5000);
-          if (elapsed > 3600) {
+          // Slow, smooth 3.3s reverse diffusion from Gaussian noise -> predicted word
+          const elapsed = Math.max(0, now - phaseStart);
+          const prog = Math.min(1, elapsed / 3300);
+          const eased = 0.5 - 0.5 * Math.cos(prog * Math.PI);
+          currentT = Math.max(0, 0.94 * (1 - eased));
+          beamStrength = 1.0 - prog * 0.55;
+          updateTReadout(currentT);
+          if (prog >= 1) {
+            currentT = 0;
             phase = 'ambient';
-            setCanvasStatus('Latent Field · Hover or Denoise');
+            updateTReadout(0);
           }
+        } else if (phase === 'manual') {
+          beamStrength = 0.32 + Math.sin(Math.min(1, Math.max(0, currentT)) * Math.PI) * 0.68;
         } else {
-          // Gentle ambient latent orbit
-          manifoldPull = 0.012;
-          guideEmphasis = 0.22;
+          currentT = 0;
+          beamStrength = (hoveredContextIdx !== -1 || lockedContextIdx !== -1) ? 1.0 : 0.32;
         }
       }
 
-      // Draw manifold contour guides
-      drawManifoldGuide(cx, cy, scale, pal, guideEmphasis);
-
-      // Draw expanding forward-noise ripple ring
-      if (phase === 'noising' && rippleProgress > 0) {
-        const ringR = rippleProgress * scale * 0.72;
+      if (!isMobileStage()) {
         ctx.save();
-        ctx.strokeStyle = `rgba(${pal.c2}, ${((1 - rippleProgress) * 0.55).toFixed(3)})`;
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = `rgba(${pal.guide}, 0.14)`;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 6]);
         ctx.beginPath();
-        ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+        ctx.moveTo(width * 0.43, 28);
+        ctx.lineTo(width * 0.43, height - 14);
         ctx.stroke();
         ctx.restore();
       }
 
-      // Update particle kinematics
+      const cleanProgress = 1 - currentT;
+
+      // Subtle crisp ghost watermark as letters finish crystallizing
+      if (cleanProgress > 0.82 && textRenderMeta.word) {
+        const ghostAlpha = ((cleanProgress - 0.82) / 0.18) * 0.085;
+        ctx.save();
+        ctx.font = textRenderMeta.font;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = `rgba(${pal.ink}, ${ghostAlpha.toFixed(3)})`;
+        ctx.fillText(textRenderMeta.word, textRenderMeta.x, textRenderMeta.y);
+        ctx.restore();
+      }
+
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
-        if (!paused) {
-          // Record short fading trail when moving swiftly
-          if (phase === 'noising' || phase === 'denoising') {
+        const localT = currentT <= 0.001
+          ? 0
+          : (currentT >= 0.999 ? 1 : Math.max(0, Math.min(1, (currentT + p.stagger - 0.08) / 0.92)));
+
+        const swirl = Math.sin(localT * Math.PI) * p.swirl;
+        const jitterAmp = localT * 4.5 + (localT === 0 ? 0.32 : 0);
+        const jitterX = Math.sin(now * (localT > 0.1 ? 0.008 : 0.0018) + i * 1.9) * jitterAmp;
+        const jitterY = Math.cos(now * (localT > 0.1 ? 0.007 : 0.0015) + i * 2.3) * jitterAmp;
+
+        let targetX = p.tx + (p.noiseX - p.tx) * localT + swirl + jitterX;
+        let targetY = p.ty + (p.noiseY - p.ty) * localT - swirl * 0.55 + jitterY;
+
+        // Interactive dust-ripple when hovering over the denoised word
+        if (mouse.active) {
+          const dx = targetX - mouse.x;
+          const dy = targetY - mouse.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 1 && dist < 72) {
+            const push = (1 - dist / 72) * 26;
+            targetX += (dx / dist) * push;
+            targetY += (dy / dist) * push;
+          }
+        }
+
+        if (phase === 'ambient' && !paused) {
+          p.x += (targetX - p.x) * 0.22;
+          p.y += (targetY - p.y) * 0.22;
+        } else {
+          if (!paused && (phase === 'denoising' || phase === 'manual') && localT > 0.04 && localT < 0.96) {
             p.trail.push({ x: p.x, y: p.y });
-            if (p.trail.length > 7) p.trail.shift();
+            if (p.trail.length > 5) p.trail.shift();
           } else if (p.trail.length > 0) {
             p.trail.shift();
           }
-
-          if (phase === 'noising') {
-            p.vx += (Math.random() - 0.5) * 1.15;
-            p.vy += (Math.random() - 0.5) * 1.15;
-            p.vx *= 0.94;
-            p.vy *= 0.94;
-          } else {
-            const target = computeManifoldPoint(p, t, cx, cy, scale);
-            // Smooth score-vector pull toward latent manifold
-            p.vx += (target.x - p.x) * manifoldPull * 0.22;
-            p.vy += (target.y - p.y) * manifoldPull * 0.22;
-
-            // Subtle ambient curl drift
-            const curl = Math.sin(p.x * 0.005 + t * 0.0004) + Math.cos(p.y * 0.005 - t * 0.0003);
-            const driftAmt = phase === 'ambient' ? 0.04 : 0.015;
-            p.vx += Math.cos(curl) * driftAmt;
-            p.vy += Math.sin(curl) * driftAmt;
-
-            // Responsive mouse swirl & constellation attractor
-            if (mouse.active) {
-              const dx = mouse.x - p.x;
-              const dy = mouse.y - p.y;
-              const dist = Math.hypot(dx, dy);
-              if (dist > 10 && dist < 210) {
-                const factor = (1 - dist / 210);
-                // Gentle tangential swirl + slight attraction
-                p.vx += (dx / dist) * factor * 0.35 - (dy / dist) * factor * 0.24;
-                p.vy += (dy / dist) * factor * 0.35 + (dx / dist) * factor * 0.24;
-              }
-            }
-
-            p.vx *= 0.89;
-            p.vy *= 0.89;
-          }
-
-          p.x += p.vx;
-          p.y += p.vy;
-
-          // Keep softly inside bounds
-          if (p.x < 8) { p.x = 8; p.vx = Math.abs(p.vx) * 0.6; }
-          if (p.x > width - 8) { p.x = width - 8; p.vx = -Math.abs(p.vx) * 0.6; }
-          if (p.y < 8) { p.y = 8; p.vy = Math.abs(p.vy) * 0.6; }
-          if (p.y > height - 8) { p.y = height - 8; p.vy = -Math.abs(p.vy) * 0.6; }
+          p.x = targetX;
+          p.y = targetY;
         }
       }
 
-      // Draw manifold edges between nearby nodes
-      const linkDist = phase === 'denoising' || phase === 'settled' ? 128 : 112;
+      drawCrossAttentionBeams(pal, now, beamStrength, showPackets && !paused);
+
+      const focus = hoveredContextIdx !== -1 ? hoveredContextIdx : lockedContextIdx;
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
-        const rgb = p.cluster === 0 ? pal.c0 : (p.cluster === 1 ? pal.c1 : pal.c2);
-
-        for (let j = i + 1; j < particles.length; j++) {
-          const q = particles[j];
-          const dx = p.x - q.x;
-          const dy = p.y - q.y;
-          const d = Math.hypot(dx, dy);
-          if (d < linkDist) {
-            const baseAlpha = (1 - d / linkDist) * (0.28 + guideEmphasis * 0.22);
-            ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.55, baseAlpha).toFixed(3)})`;
-            ctx.lineWidth = p.cluster === q.cluster ? 1.15 : 0.75;
-            ctx.beginPath();
-            ctx.moveTo(p.x, p.y);
-            ctx.lineTo(q.x, q.y);
-            ctx.stroke();
-          }
-        }
-
-        // Bright edges to cursor when hovering
-        if (mouse.active) {
-          const md = Math.hypot(mouse.x - p.x, mouse.y - p.y);
-          if (md < 165) {
-            ctx.strokeStyle = `rgba(${pal.c0}, ${((1 - md / 165) * 0.45).toFixed(3)})`;
-            ctx.lineWidth = 1.1;
-            ctx.beginPath();
-            ctx.moveTo(p.x, p.y);
-            ctx.lineTo(mouse.x, mouse.y);
-            ctx.stroke();
-          }
-        }
-      }
-
-      // Draw particle trails & glowing nodes
-      for (let i = 0; i < particles.length; i++) {
-        const p = particles[i];
-        const rgb = p.cluster === 0 ? pal.c0 : (p.cluster === 1 ? pal.c1 : pal.c2);
+        const rgb = gradientColorAt(pal, p.normX);
+        const isFocused = focus === p.sliceIdx;
+        const boost = focus === -1 ? 1 : (isFocused ? 1.35 : 0.24);
 
         if (p.trail.length > 1) {
           ctx.beginPath();
@@ -1407,20 +1681,20 @@
             else ctx.lineTo(pt.x, pt.y);
           }
           ctx.lineTo(p.x, p.y);
-          ctx.strokeStyle = `rgba(${rgb}, 0.34)`;
+          ctx.strokeStyle = `rgba(${rgb}, ${(0.34 * boost).toFixed(3)})`;
           ctx.lineWidth = p.r * 0.85;
           ctx.lineCap = 'round';
           ctx.stroke();
         }
 
-        // Subtle outer halo
-        ctx.fillStyle = `rgba(${rgb}, ${(0.16 + guideEmphasis * 0.14).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r * 2.1, 0, Math.PI * 2);
-        ctx.fill();
+        if (cleanProgress > 0.25 || isFocused) {
+          ctx.fillStyle = `rgba(${rgb}, ${Math.min(0.42, (0.12 + cleanProgress * 0.14) * boost).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r * (isFocused && focus !== -1 ? 2.4 : 1.75), 0, Math.PI * 2);
+          ctx.fill();
+        }
 
-        // Crisp core dot
-        ctx.fillStyle = `rgba(${rgb}, ${(0.65 + guideEmphasis * 0.3).toFixed(3)})`;
+        ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, (0.58 + cleanProgress * 0.38) * boost).toFixed(3)})`;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
         ctx.fill();
@@ -1432,26 +1706,29 @@
     }
 
     resizeCanvas();
-    seedParticles();
 
-    if (paused) {
-      if (pauseLabel) pauseLabel.textContent = 'Play';
-      pauseBtn?.setAttribute('aria-pressed', 'true');
-      // Place particles cleanly on the manifold for static view
-      const cx = width * 0.75;
-      const cy = height * 0.48;
-      const scale = Math.min(width, height) * 0.92;
-      particles.forEach((p) => {
-        const pt = computeManifoldPoint(p, 0, cx, cy, scale);
-        p.x = pt.x;
-        p.y = pt.y;
+    function bootStudio() {
+      sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+      if (paused) {
+        if (pauseLabel) pauseLabel.textContent = 'Play';
+        pauseBtn?.setAttribute('aria-pressed', 'true');
+        renderContextPrompt(activeContextWords, true);
+        currentT = 0;
+        updateTReadout(0);
+        drawFrame(0);
+      } else {
+        startPhraseCompletion('intro');
+        requestAnimationFrame(drawFrame);
+      }
+    }
+
+    bootStudio();
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+        measureTokenAnchors();
+        if (paused) drawFrame(lastTimestamp);
       });
-      drawFrame(0);
-    } else {
-      // Begin with an immediate visible denoising convergence on load!
-      phase = 'denoising';
-      phaseStart = performance.now();
-      requestAnimationFrame(drawFrame);
     }
 
     window.addEventListener('resize', () => {
@@ -1459,20 +1736,50 @@
       if (paused) drawFrame(lastTimestamp);
     });
 
-    if (heroSection) {
-      heroSection.addEventListener('mousemove', (e) => {
+    if (hybridStage) {
+      hybridStage.addEventListener('mousemove', (e) => {
         const rect = latentCanvas.getBoundingClientRect();
         mouse.x = e.clientX - rect.left;
         mouse.y = e.clientY - rect.top;
         mouse.active = true;
       });
-      heroSection.addEventListener('mouseleave', () => {
+      hybridStage.addEventListener('mouseleave', () => {
         mouse.active = false;
       });
     }
 
+    if (tSlider) {
+      tSlider.addEventListener('input', () => {
+        const tVal = Number(tSlider.value) / 100;
+        currentT = tVal;
+        phase = 'manual';
+        updateTReadout(tVal);
+        if (paused) drawFrame(lastTimestamp);
+      });
+    }
+
+    phraseBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (promptInput) promptInput.value = '';
+        startPhraseCompletion(btn.dataset.phraseId);
+      });
+    });
+
+    if (promptForm && promptInput) {
+      promptForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const val = promptInput.value.trim();
+        if (val) startPhraseCompletion('custom', val);
+        else startPhraseCompletion(activePhraseId);
+      });
+    }
+
     if (denoiseBtn) {
-      denoiseBtn.addEventListener('click', () => triggerDenoiseCycle(performance.now()));
+      denoiseBtn.addEventListener('click', () => {
+        const val = promptInput?.value.trim();
+        if (val) startPhraseCompletion('custom', val);
+        else startPhraseCompletion(activePhraseId);
+      });
     }
 
     if (pauseBtn) {
@@ -1482,8 +1789,6 @@
         pauseBtn.setAttribute('aria-pressed', String(paused));
         if (!paused) {
           requestAnimationFrame(drawFrame);
-        } else {
-          setCanvasStatus('Latent Field · Paused');
         }
       });
     }

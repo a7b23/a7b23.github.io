@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400;1,6..72,500&display=swap" rel="stylesheet">
 
-  <link rel="stylesheet" href="styles.css?v=3">
+  <link rel="stylesheet" href="styles.css?v=7">
 
   <!-- Prevent theme flash on load -->
   <script>
@@ -91,10 +91,6 @@
          HERO SECTION
          =================================================================== -->
     <section id="about" class="hero-section">
-      <div class="hero-canvas-wrap" aria-hidden="true">
-        <canvas id="latent-canvas"></canvas>
-      </div>
-
       <div class="container hero-grid">
         <div class="hero-copy">
           <div class="status-pill">
@@ -174,15 +170,58 @@
         </aside>
       </div>
 
-      <!-- Interactive Latent Diffusion Field Controls -->
-      <div class="canvas-controls">
-        <span class="canvas-status" id="canvas-status">Latent Field · Hover or Denoise</span>
-        <button type="button" class="canvas-pill accent" id="canvas-denoise-btn" title="Inject Gaussian noise then run reverse diffusion denoising onto the latent manifold">
-          <span>✦ Denoise field</span>
-        </button>
-        <button type="button" class="canvas-pill" id="canvas-pause-btn" aria-pressed="false" title="Pause or resume background particle field">
-          <span id="canvas-pause-label">Pause</span>
-        </button>
+      <!-- Dedicated Unobstructed Hybrid LLM × Diffusion Interactive Studio -->
+      <div class="container">
+        <div class="hybrid-studio" id="hybrid-studio" aria-label="Interactive LLM token decoding, cross-attention, and latent diffusion synthesizer">
+          <div class="studio-header">
+            <div class="studio-header-left">
+              <span class="dock-badge" title="LLM context prompt attends into a continuous diffusion decoder to generate the next word">LLM × Diffusion</span>
+              <div class="preset-group" role="group" aria-label="Choose a context prompt to complete via diffusion">
+                <button type="button" class="preset-pill active" data-phrase-id="intro">Hi, I am …</button>
+                <button type="button" class="preset-pill" data-phrase-id="deepmind">Building at …</button>
+                <button type="button" class="preset-pill" data-phrase-id="gemini">Post-training …</button>
+                <button type="button" class="preset-pill" data-phrase-id="nanobanana">Co-led …</button>
+                <button type="button" class="preset-pill" data-phrase-id="neon">Core-contributor …</button>
+              </div>
+            </div>
+
+            <div class="prompt-controls">
+              <form class="prompt-form" id="prompt-form">
+                <label for="prompt-input" class="sr-only">Type any custom word to decode from noise</label>
+                <input type="text" id="prompt-input" class="prompt-input" maxlength="18" placeholder="Custom word… e.g. stanford" autocomplete="off">
+              </form>
+              <button type="button" class="canvas-pill accent" id="canvas-denoise-btn" title="Start from noise and decode the word">
+                <span>✦ Decode</span>
+              </button>
+              <button type="button" class="canvas-pill" id="canvas-pause-btn" aria-pressed="false" title="Pause or resume animation">
+                <span id="canvas-pause-label">Pause</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="hybrid-stage" id="hybrid-stage">
+            <canvas id="latent-canvas"></canvas>
+            <span class="stage-col-label left">Prompt Context</span>
+            <span class="stage-col-label mid">Attention</span>
+            <span class="stage-col-label right">Denoised Output</span>
+
+            <div class="stage-token-rail">
+              <div class="token-stream" id="token-stream" aria-live="polite">
+                <!-- Context prompt words rendered dynamically -->
+              </div>
+            </div>
+          </div>
+
+          <div class="studio-footer">
+            <span class="studio-hint">Hover context words for attention · Drag <strong>t</strong> to scrub noise ↔ letters</span>
+
+            <div class="t-scrubber-wrap">
+              <label for="diffusion-t-slider">Noise t</label>
+              <input type="range" id="diffusion-t-slider" class="t-slider" min="0" max="100" value="100" title="Drag to manually scrub diffusion noise level t between 1.00 (noise) and 0.00 (denoised)">
+              <span class="canvas-status" id="canvas-status">t = 1.00</span>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -758,6 +797,6 @@
   <!-- Toast Notification -->
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="app.js?v=4" defer></script>
+  <script src="app.js?v=9" defer></script>
 </body>
 </html>
