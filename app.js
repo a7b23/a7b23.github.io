@@ -1083,10 +1083,11 @@
 
   /* ------------------------------------------------------------------------
      10. Hybrid LLM × Diffusion Phrase-Completion Studio (Hero)
-         Shows a meaningful LLM context prompt on the left, sends cross-attention
-         beams across the bridge, and slowly denoises the final answer word
-         (starting with "Hi, I am" -> "Abhishek", plus 4 more phrases & custom words!)
+         Viewport-triggered & smoothly auto-cycling LLM × Latent Diffusion
+         visualizer with multi-head cross-attention bridge, 2D score vector
+         field, spring-damped particle crystallization, and click noise ripples.
      ------------------------------------------------------------------------ */
+  const hybridStudio = document.getElementById('hybrid-studio');
   const latentCanvas = document.getElementById('latent-canvas');
   const hybridStage = document.getElementById('hybrid-stage');
   const tokenStreamEl = document.getElementById('token-stream');
@@ -1098,6 +1099,8 @@
   const pauseBtn = document.getElementById('canvas-pause-btn');
   const pauseLabel = document.getElementById('canvas-pause-label');
   const canvasStatus = document.getElementById('canvas-status');
+  const phasePill = document.getElementById('canvas-phase-pill');
+  const cycleBar = document.getElementById('stage-cycle-bar');
 
   if (latentCanvas && latentCanvas.getContext) {
     const ctx = latentCanvas.getContext('2d');
@@ -1109,8 +1112,14 @@
     let height = 0;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let paused = prefersReduced;
-    let mouse = { x: -9999, y: -9999, active: false };
+    let rafId = null;
+    let isInViewport = false;
+    let hasStartedIntro = false;
+    let isHoveringStudio = false;
+    let isCustomWord = false;
+    let mouse = { x: -9999, y: -9999, vx: 0, vy: 0, active: false };
 
+    const PHRASE_ORDER = ['intro', 'deepmind', 'gemini', 'nanobanana', 'neon'];
     const PHRASES = {
       intro: {
         id: 'intro',
@@ -1139,24 +1148,38 @@
       }
     };
 
+    const TIMING = {
+      context: 680,
+      attention: 620,
+      denoising: 2900,
+      hold: 3800,
+      dissolve: 680
+    };
+
     let activePhraseId = 'intro';
     let activeContextWords = PHRASES.intro.context;
     let activeTargetWord = PHRASES.intro.target;
     let hoveredContextIdx = -1;
     let lockedContextIdx = -1;
     let tokenAnchors = [];
+    let tokenChipEls = [];
     let decodeTimers = [];
 
-    // Phase machine: 'context' | 'attention' | 'denoising' | 'ambient' | 'manual'
-    let phase = 'ambient';
-    let phaseStart = 0;
+    // Phase machine: 'waiting' | 'context' | 'attention' | 'denoising' | 'ambient' | 'dissolve' | 'manual'
+    let phase = 'waiting';
+    let phaseElapsed = 0;
+    let holdElapsed = 0;
+    let shimmerProgress = 2; // 0..1 active sweep after crystallization, >1 idle
     let currentT = 1.0;
     let lastTimestamp = 0;
+    let lastPhaseLabel = '';
 
-    const MAX_PARTICLES = 480;
+    const MAX_PARTICLES = 660;
     let particles = [];
     let sliceGroups = [];
-    let textRenderMeta = { font: '', x: 0, y: 0, word: '' };
+    let scoreGrid = [];
+    let shockwaves = [];
+    let textRenderMeta = { font: '', x: 0, y: 0, word: '', totalW: 0 };
 
     function isMobileStage() {
       return width <= 700;
@@ -1167,19 +1190,19 @@
         return {
           minX: width * 0.06,
           maxX: width * 0.94,
-          minY: height * 0.38,
+          minY: height * 0.37,
           maxY: height * 0.94,
           cx: width * 0.5,
-          cy: height * 0.67
+          cy: height * 0.66
         };
       }
       return {
-        minX: width * 0.45,
+        minX: width * 0.43,
         maxX: width * 0.96,
-        minY: height * 0.16,
+        minY: height * 0.14,
         maxY: height * 0.92,
-        cx: width * 0.705,
-        cy: height * 0.55
+        cx: width * 0.695,
+        cy: height * 0.54
       };
     }
 
@@ -1207,7 +1230,7 @@
       return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
     }
 
-    function sampleTargetWordParticles(word, contextCount) {
+    function extractWordPoints(word) {
       const box = getDiffusionBox();
       const boxW = Math.max(160, Math.floor(box.maxX - box.minX));
       const boxH = Math.max(110, Math.floor(box.maxY - box.minY));
@@ -1216,7 +1239,7 @@
       offscreen.height = boxH;
       offCtx.clearRect(0, 0, boxW, boxH);
 
-      let fontSize = Math.min(92, Math.floor(boxH * 0.64));
+      let fontSize = Math.min(98, Math.floor(boxH * 0.62));
       const fontStack = `'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
       offCtx.textAlign = 'left';
       offCtx.textBaseline = 'middle';
@@ -1238,7 +1261,8 @@
         font: `800 ${fontSize}px ${fontStack}`,
         x: box.minX + startX,
         y: box.minY + midY,
-        word
+        word,
+        totalW
       };
 
       const imgData = offCtx.getImageData(0, 0, boxW, boxH).data;
@@ -1267,19 +1291,84 @@
         rawPoints[j] = tmp;
       }
 
-      const selected = rawPoints.slice(0, MAX_PARTICLES);
-      const spreadX = boxW * 0.34;
-      const spreadY = boxH * 0.36;
+      return {
+        points: rawPoints.slice(0, MAX_PARTICLES),
+        box,
+        boxW,
+        boxH,
+        fontSize,
+        rand
+      };
+    }
+
+    function buildScoreField(box, targetPts) {
+      scoreGrid = [];
+      if (targetPts.length === 0) return;
+
+      const cols = isMobileStage() ? 9 : 13;
+      const rows = isMobileStage() ? 4 : 6;
+      const padX = (box.maxX - box.minX) * 0.05;
+      const padY = (box.maxY - box.minY) * 0.08;
+      const stride = Math.max(1, Math.floor(targetPts.length / 42));
+
+      for (let r = 0; r < rows; r++) {
+        const gy = box.minY + padY + ((r + 0.5) / rows) * (box.maxY - box.minY - padY * 2);
+        for (let c = 0; c < cols; c++) {
+          const gx = box.minX + padX + ((c + 0.5) / cols) * (box.maxX - box.minX - padX * 2);
+          let vx = 0;
+          let vy = 0;
+          let wSum = 0;
+
+          for (let k = 0; k < targetPts.length; k += stride) {
+            const pt = targetPts[k];
+            const dx = pt.tx - gx;
+            const dy = pt.ty - gy;
+            const d2 = dx * dx + dy * dy + 650;
+            const w = 1 / (d2 * Math.sqrt(d2));
+            vx += dx * w;
+            vy += dy * w;
+            wSum += w;
+          }
+
+          if (wSum > 0) {
+            const len = Math.hypot(vx, vy) || 1;
+            scoreGrid.push({
+              x: gx,
+              y: gy,
+              dx: vx / len,
+              dy: vy / len,
+              mag: Math.min(1, len / (wSum * 140) + 0.25)
+            });
+          }
+        }
+      }
+    }
+
+    function sampleTargetWordParticles(word, contextCount, preserveCurrentPos) {
+      const { points, box, boxW, boxH, fontSize, rand } = extractWordPoints(word);
+      const spreadX = boxW * 0.36;
+      const spreadY = boxH * 0.37;
       const numSlices = Math.max(1, contextCount);
+      const prevParticles = preserveCurrentPos ? particles : [];
 
       particles = [];
       sliceGroups = Array.from({ length: numSlices }, () => []);
 
-      selected.forEach((pt, idx) => {
-        const nx = box.cx + gaussianRand(rand) * spreadX;
-        const ny = box.cy + gaussianRand(rand) * spreadY;
-        const clampedNX = Math.max(box.minX + 6, Math.min(box.maxX - 6, nx));
-        const clampedNY = Math.max(box.minY + 6, Math.min(box.maxY - 6, ny));
+      points.forEach((pt, idx) => {
+        const prev = prevParticles.length > 0 ? prevParticles[idx % prevParticles.length] : null;
+        let clampedNX;
+        let clampedNY;
+
+        if (preserveCurrentPos && prev) {
+          clampedNX = Math.max(box.minX + 6, Math.min(box.maxX - 6, prev.x + gaussianRand(rand) * 14));
+          clampedNY = Math.max(box.minY + 6, Math.min(box.maxY - 6, prev.y + gaussianRand(rand) * 14));
+        } else {
+          const nx = box.cx + gaussianRand(rand) * spreadX;
+          const ny = box.cy + gaussianRand(rand) * spreadY;
+          clampedNX = Math.max(box.minX + 6, Math.min(box.maxX - 6, nx));
+          clampedNY = Math.max(box.minY + 6, Math.min(box.maxY - 6, ny));
+        }
+
         const sliceIdx = Math.min(numSlices - 1, Math.floor(pt.normX * numSlices));
 
         const p = {
@@ -1291,26 +1380,56 @@
           noiseY: clampedNY,
           x: clampedNX,
           y: clampedNY,
+          ox: 0,
+          oy: 0,
+          ovx: 0,
+          ovy: 0,
           sliceIdx,
-          stagger: pt.normX * 0.16,
-          swirl: (idx % 2 === 0 ? 1 : -1) * (10 + (idx % 5) * 4.5),
-          r: fontSize >= 56 ? (1.85 + (idx % 3) * 0.32) : (1.55 + (idx % 3) * 0.25),
+          stagger: pt.normX * 0.2 + (idx % 7) * 0.012,
+          swirl: (idx % 2 === 0 ? 1 : -1) * (12 + (idx % 6) * 5.2),
+          r: fontSize >= 56 ? (1.75 + (idx % 3) * 0.34) : (1.45 + (idx % 3) * 0.26),
+          phaseSeed: rand() * Math.PI * 2,
           trail: []
         };
         particles.push(p);
         sliceGroups[sliceIdx].push(p);
       });
+
+      buildScoreField(box, points);
+    }
+
+    // Smoothly update target coordinates after webfont loads without resetting noise or jumping
+    function refreshTargetsInPlace() {
+      if (!activeTargetWord || particles.length === 0) return;
+      const { points, box, fontSize } = extractWordPoints(activeTargetWord);
+      if (points.length === 0) return;
+      const numSlices = Math.max(1, activeContextWords.length);
+      sliceGroups = Array.from({ length: numSlices }, () => []);
+
+      for (let i = 0; i < particles.length; i++) {
+        const pt = points[i % points.length];
+        const p = particles[i];
+        p.tx = pt.tx;
+        p.ty = pt.ty;
+        p.normX = pt.normX;
+        p.sliceIdx = Math.min(numSlices - 1, Math.floor(pt.normX * numSlices));
+        p.r = fontSize >= 56 ? (1.75 + (i % 3) * 0.34) : (1.45 + (i % 3) * 0.26);
+        sliceGroups[p.sliceIdx].push(p);
+      }
+      buildScoreField(box, points);
     }
 
     function resizeCanvas() {
       const rect = latentCanvas.parentElement.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
       width = rect.width;
       height = rect.height;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
       latentCanvas.width = Math.floor(width * dpr);
       latentCanvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       if (activeTargetWord) {
-        sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+        sampleTargetWordParticles(activeTargetWord, activeContextWords.length, false);
       }
       measureTokenAnchors();
     }
@@ -1320,6 +1439,7 @@
       const canvasRect = latentCanvas.getBoundingClientRect();
       const mobile = isMobileStage();
       const chips = Array.from(tokenStreamEl.querySelectorAll('.token-chip[data-ctx-idx]'));
+      tokenChipEls = chips;
       tokenAnchors = chips.map((chip) => {
         const r = chip.getBoundingClientRect();
         return {
@@ -1335,28 +1455,33 @@
       const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
       if (isDark) {
         return {
-          stops: [[96, 165, 250], [165, 180, 252], [251, 191, 36]],
-          c: ['96, 165, 250', '165, 180, 252', '251, 191, 36', '45, 212, 191'],
+          isDark: true,
+          stops: [[96, 165, 250], [129, 140, 248], [251, 191, 36]],
+          c: ['96, 165, 250', '129, 140, 248', '251, 191, 36', '45, 212, 191'],
           guide: '148, 163, 184',
-          ink: '243, 244, 246'
+          field: '148, 163, 184',
+          ink: '243, 244, 246',
+          bridgeBg: '17, 21, 30'
         };
       }
       return {
+        isDark: false,
         stops: [[29, 78, 216], [79, 70, 229], [217, 119, 6]],
         c: ['29, 78, 216', '79, 70, 229', '217, 119, 6', '13, 148, 136'],
         guide: '100, 116, 139',
-        ink: '22, 22, 20'
+        field: '71, 85, 105',
+        ink: '22, 22, 20',
+        bridgeBg: '255, 255, 255'
       };
     }
 
-    // Smooth cohesive gradient across the denoised answer word
     function gradientColorAt(pal, normX) {
       const s = pal.stops;
       let a, b, u;
-      if (normX < 0.55) {
-        a = s[0]; b = s[1]; u = normX / 0.55;
+      if (normX < 0.52) {
+        a = s[0]; b = s[1]; u = normX / 0.52;
       } else {
-        a = s[1]; b = s[2]; u = (normX - 0.55) / 0.45;
+        a = s[1]; b = s[2]; u = (normX - 0.52) / 0.48;
       }
       const r = Math.round(a[0] + (b[0] - a[0]) * u);
       const g = Math.round(a[1] + (b[1] - a[1]) * u);
@@ -1373,15 +1498,56 @@
       }
     }
 
+    function setPhaseLabel(text) {
+      if (phasePill && text !== lastPhaseLabel) {
+        lastPhaseLabel = text;
+        phasePill.textContent = text;
+      }
+    }
+
+    function setCycleProgress(fraction) {
+      if (!cycleBar) return;
+      const pct = Math.max(0, Math.min(100, fraction * 100));
+      cycleBar.style.width = `${pct.toFixed(1)}%`;
+      cycleBar.style.opacity = pct > 0.5 ? '0.85' : '0';
+    }
+
     function clearDecodeTimers() {
       decodeTimers.forEach((id) => clearTimeout(id));
       decodeTimers = [];
+    }
+
+    function updateChipAttentionUI(now, activeSweepIdx) {
+      if (tokenChipEls.length === 0) return;
+      const focus = hoveredContextIdx !== -1 ? hoveredContextIdx : lockedContextIdx;
+      for (let i = 0; i < tokenChipEls.length; i++) {
+        const chip = tokenChipEls[i];
+        const idx = Number(chip.dataset.ctxIdx || 0);
+        const isSweep = focus === -1 && activeSweepIdx === idx;
+        chip.classList.toggle('pulsing', isSweep);
+
+        let weight;
+        if (focus !== -1) {
+          weight = focus === idx ? 1.0 : 0.16;
+        } else if (phase === 'attention') {
+          weight = isSweep ? 0.96 : 0.42;
+        } else if (phase === 'denoising') {
+          weight = 0.58 + 0.34 * (0.5 + 0.5 * Math.sin(now * 0.006 + idx * 1.4));
+        } else if (phase === 'ambient') {
+          weight = 0.34 + 0.22 * (0.5 + 0.5 * Math.sin(now * 0.0024 + idx * 1.3));
+        } else {
+          weight = 0.26;
+        }
+        chip.style.setProperty('--attn', weight.toFixed(2));
+      }
     }
 
     function renderContextPrompt(words, instant) {
       if (!tokenStreamEl) return;
       clearDecodeTimers();
       tokenStreamEl.innerHTML = '';
+      tokenChipEls = [];
+      tokenAnchors = [];
       lockedContextIdx = -1;
       hoveredContextIdx = -1;
 
@@ -1391,8 +1557,8 @@
         chip.className = 'token-chip';
         chip.dataset.ctxIdx = String(idx);
         chip.dataset.cluster = String(idx % 4);
-        chip.textContent = word;
         chip.title = `Hover or click to inspect cross-attention from "${word}"`;
+        chip.innerHTML = `<span class="token-idx">t${idx}</span><span>${escapeHtml(word)}</span><span class="token-attn-bar" aria-hidden="true"></span>`;
 
         chip.addEventListener('mouseenter', () => {
           hoveredContextIdx = idx;
@@ -1433,28 +1599,60 @@
             const id2 = setTimeout(() => {
               appendNextSlot();
               measureTokenAnchors();
-            }, 130);
+            }, 110);
             decodeTimers.push(id2);
           }
-        }, idx * 140);
+        }, idx * 125);
         decodeTimers.push(id);
       });
     }
 
-    function startPhraseCompletion(phraseId, customWord) {
+    function ensureLoop() {
+      if (rafId === null && !paused) {
+        lastTimestamp = performance.now();
+        rafId = requestAnimationFrame(drawFrame);
+      }
+    }
+
+    function setPausedState(nextPaused) {
+      paused = nextPaused;
+      if (pauseLabel) pauseLabel.textContent = paused ? 'Play' : 'Pause';
+      pauseBtn?.setAttribute('aria-pressed', String(paused));
+      hybridStudio?.classList.toggle('is-paused', paused);
+      if (paused) {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        setPhaseLabel('Paused');
+      } else {
+        if (!hasStartedIntro) {
+          hasStartedIntro = true;
+          startPhraseCompletion(activePhraseId, isCustomWord ? activeTargetWord : null, { morph: false });
+        }
+        ensureLoop();
+      }
+    }
+
+    function startPhraseCompletion(phraseId, customWord, options) {
+      const opts = options || {};
       if (paused) {
         paused = false;
         if (pauseLabel) pauseLabel.textContent = 'Pause';
         pauseBtn?.setAttribute('aria-pressed', 'false');
-        requestAnimationFrame(drawFrame);
+        hybridStudio?.classList.remove('is-paused');
       }
 
+      hasStartedIntro = true;
+
       if (customWord && customWord.trim()) {
+        isCustomWord = true;
         activePhraseId = 'custom';
-        activeContextWords = ['Denoising', 'custom', 'word'];
+        activeContextWords = ['Denoising', 'custom', 'prompt'];
         activeTargetWord = customWord.trim().replace(/\s+/g, ' ').slice(0, 18);
         phraseBtns.forEach((b) => b.classList.remove('active'));
       } else {
+        isCustomWord = false;
         const item = PHRASES[phraseId] || PHRASES.intro;
         activePhraseId = item.id;
         activeContextWords = item.context;
@@ -1462,12 +1660,46 @@
         phraseBtns.forEach((b) => b.classList.toggle('active', b.dataset.phraseId === activePhraseId));
       }
 
-      sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+      sampleTargetWordParticles(activeTargetWord, activeContextWords.length, Boolean(opts.morph));
       currentT = 1.0;
       phase = 'context';
-      phaseStart = 0;
+      phaseElapsed = 0;
+      holdElapsed = 0;
+      shimmerProgress = 2;
       updateTReadout(1.0);
+      setCycleProgress(0);
+      setPhaseLabel('Tokenizing');
       renderContextPrompt(activeContextWords, false);
+      ensureLoop();
+    }
+
+    function spawnNoiseShockwave(cx, cy) {
+      const box = getDiffusionBox();
+      // Only trigger inside or near the diffusion area
+      if (cx < box.minX - 24) return;
+      shockwaves.push({
+        x: cx,
+        y: cy,
+        radius: 6,
+        maxRadius: 155,
+        alpha: 0.9
+      });
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        const dx = p.x - cx;
+        const dy = p.y - cy;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 145) {
+          const force = (1 - dist / 145) * 14.5;
+          const angle = dist > 1 ? Math.atan2(dy, dx) : p.phaseSeed;
+          const swirlAngle = angle + 0.55;
+          p.ovx += Math.cos(swirlAngle) * force + (Math.cos(p.phaseSeed) * 2.2);
+          p.ovy += Math.sin(swirlAngle) * force + (Math.sin(p.phaseSeed) * 2.2);
+        }
+      }
+      if (paused) {
+        drawFrame(performance.now());
+      }
     }
 
     function cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, u) {
@@ -1478,12 +1710,86 @@
       };
     }
 
-    function drawCrossAttentionBeams(pal, tMs, beamStrength, showPackets) {
+    function drawScoreVectorField(pal, now, tVal) {
+      if (scoreGrid.length === 0) return;
+      // Visible during noise/denoising, very subtle calm ticks at t=0
+      const baseStrength = 0.08 + Math.sin(Math.min(1, tVal) * Math.PI * 0.85) * 0.24 + tVal * 0.08;
+      ctx.save();
+      ctx.lineCap = 'round';
+
+      for (let i = 0; i < scoreGrid.length; i++) {
+        const g = scoreGrid[i];
+        let dirX = g.dx;
+        let dirY = g.dy;
+        let alpha = baseStrength * g.mag;
+        let arrowLen = 7 + tVal * 6;
+
+        // Cursor locally deflects and brightens the score field
+        if (mouse.active) {
+          const mdx = g.x - mouse.x;
+          const mdy = g.y - mouse.y;
+          const mdist = Math.hypot(mdx, mdy);
+          if (mdist < 115 && mdist > 1) {
+            const inf = 1 - mdist / 115;
+            dirX = dirX * (1 - inf * 0.7) + (mdx / mdist) * inf * 0.7;
+            dirY = dirY * (1 - inf * 0.7) + (mdy / mdist) * inf * 0.7;
+            const n = Math.hypot(dirX, dirY) || 1;
+            dirX /= n;
+            dirY /= n;
+            alpha = Math.min(0.65, alpha + inf * 0.32);
+            arrowLen += inf * 4;
+          }
+        }
+
+        const wave = 0.8 + 0.2 * Math.sin(now * 0.003 + g.x * 0.025 + g.y * 0.025);
+        const x1 = g.x - dirX * (arrowLen * 0.45);
+        const y1 = g.y - dirY * (arrowLen * 0.45);
+        const x2 = g.x + dirX * (arrowLen * 0.55);
+        const y2 = g.y + dirY * (arrowLen * 0.55);
+
+        ctx.strokeStyle = `rgba(${pal.field}, ${(alpha * wave).toFixed(3)})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        // Tiny chevron tip
+        const head = 2.8;
+        const ang = Math.atan2(dirY, dirX);
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - head * Math.cos(ang - 0.55), y2 - head * Math.sin(ang - 0.55));
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - head * Math.cos(ang + 0.55), y2 - head * Math.sin(ang + 0.55));
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawCrossAttentionBridge(pal, tMs, beamStrength, showPackets, activeSweepIdx) {
       if (tokenAnchors.length === 0 || beamStrength <= 0.01) return;
-      const focus = hoveredContextIdx !== -1 ? hoveredContextIdx : lockedContextIdx;
+      const focus = hoveredContextIdx !== -1
+        ? hoveredContextIdx
+        : (lockedContextIdx !== -1 ? lockedContextIdx : activeSweepIdx);
       const mobile = isMobileStage();
 
       ctx.save();
+
+      // Desktop: 4 floating Cross-Attention Head bottleneck nodes in the middle column
+      let headNodes = [];
+      if (!mobile) {
+        const bridgeX = width * 0.33;
+        const headCount = 4;
+        for (let h = 0; h < headCount; h++) {
+          const baseY = height * (0.26 + (h / (headCount - 1)) * 0.54);
+          const driftY = Math.sin(tMs * 0.002 + h * 1.45) * 4.5;
+          const driftX = Math.cos(tMs * 0.0016 + h * 1.1) * 3.0;
+          headNodes.push({
+            x: bridgeX + driftX,
+            y: baseY + driftY,
+            rgb: pal.c[h % pal.c.length]
+          });
+        }
+      }
+
       tokenAnchors.forEach((anchor, aIdx) => {
         const group = sliceGroups[anchor.ctxIdx] || particles;
         if (!group || group.length === 0) return;
@@ -1492,128 +1798,347 @@
         const isDimmed = focus !== -1 && focus !== anchor.ctxIdx;
         const rgb = pal.c[anchor.cluster % pal.c.length];
 
-        const beamCount = 3;
-        for (let b = 0; b < beamCount; b++) {
-          const pIdx = Math.floor(((b + 0.5) / beamCount) * group.length);
-          const p = group[pIdx];
-          if (!p) continue;
+        if (!mobile && headNodes.length > 0) {
+          // 1) Token -> Bridge Head(s)
+          const primaryHead = headNodes[anchor.ctxIdx % headNodes.length];
+          const secondaryHead = headNodes[(anchor.ctxIdx + 1) % headNodes.length];
+          const linkedHeads = [primaryHead, secondaryHead];
 
-          const x0 = anchor.x;
-          const y0 = anchor.y;
-          const x3 = p.x;
-          const y3 = p.y;
+          linkedHeads.forEach((head, hOffset) => {
+            const x0 = anchor.x;
+            const y0 = anchor.y;
+            const x3 = head.x;
+            const y3 = head.y;
+            const dx = (x3 - x0) * 0.5;
+            const x1 = x0 + dx;
+            const y1 = y0;
+            const x2 = x3 - dx;
+            const y2 = y3;
 
-          let x1, y1, x2, y2;
-          if (mobile) {
-            const dy = (y3 - y0) * 0.52;
-            x1 = x0; y1 = y0 + dy;
-            x2 = x3; y2 = y3 - dy;
-          } else {
-            const dx = (x3 - x0) * 0.46;
-            x1 = x0 + dx; y1 = y0;
-            x2 = x3 - dx * 0.68; y2 = y3;
+            const weightFactor = hOffset === 0 ? 1.0 : 0.48;
+            const alpha = (isHighlighted ? 0.62 : (isDimmed ? 0.05 : 0.3)) * beamStrength * weightFactor;
+            ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = isHighlighted ? (hOffset === 0 ? 1.85 : 1.15) : (hOffset === 0 ? 1.1 : 0.75);
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+            ctx.stroke();
+
+            if (showPackets && !isDimmed && hOffset === 0) {
+              const speed = isHighlighted ? 0.00125 : 0.00082;
+              const pulseU = ((tMs * speed) + aIdx * 0.29) % 1;
+              const pt = cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, pulseU);
+              const pAlpha = Math.sin(pulseU * Math.PI) * (isHighlighted ? 0.98 : 0.85) * beamStrength;
+
+              ctx.fillStyle = `rgba(${rgb}, ${(pAlpha * 0.32).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, isHighlighted ? 5.6 : 4.2, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, pAlpha).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, isHighlighted ? 2.4 : 1.8, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          });
+
+          // 2) Bridge Head -> Target Particle Slice
+          const beamCount = 3;
+          for (let b = 0; b < beamCount; b++) {
+            const pIdx = Math.floor(((b + 0.5) / beamCount) * group.length);
+            const p = group[pIdx];
+            if (!p) continue;
+
+            const x0 = primaryHead.x;
+            const y0 = primaryHead.y;
+            const x3 = p.x;
+            const y3 = p.y;
+            const dx = (x3 - x0) * 0.45;
+            const x1 = x0 + dx;
+            const y1 = y0;
+            const x2 = x3 - dx * 0.65;
+            const y2 = y3;
+
+            const alpha = (isHighlighted ? 0.56 : (isDimmed ? 0.04 : 0.24)) * beamStrength;
+            ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = isHighlighted ? 1.55 : 0.95;
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+            ctx.stroke();
+
+            if (showPackets && !isDimmed) {
+              const speed = isHighlighted ? 0.0012 : 0.00078;
+              const pulseU = ((tMs * speed) + aIdx * 0.23 + b * 0.31 + 0.5) % 1;
+              const pt = cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, pulseU);
+              const pAlpha = Math.sin(pulseU * Math.PI) * (isHighlighted ? 0.98 : 0.8) * beamStrength;
+
+              ctx.fillStyle = `rgba(${rgb}, ${(pAlpha * 0.3).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, isHighlighted ? 5.2 : 3.8, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, pAlpha).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, isHighlighted ? 2.2 : 1.65, 0, Math.PI * 2);
+              ctx.fill();
+            }
           }
+        } else {
+          // Mobile: direct top-to-bottom attention arcs
+          const beamCount = 2;
+          for (let b = 0; b < beamCount; b++) {
+            const pIdx = Math.floor(((b + 0.5) / beamCount) * group.length);
+            const p = group[pIdx];
+            if (!p) continue;
+            const x0 = anchor.x;
+            const y0 = anchor.y;
+            const x3 = p.x;
+            const y3 = p.y;
+            const dy = (y3 - y0) * 0.52;
+            const x1 = x0; const y1 = y0 + dy;
+            const x2 = x3; const y2 = y3 - dy;
 
-          const alpha = (isHighlighted ? 0.56 : (isDimmed ? 0.04 : 0.25)) * beamStrength;
-          ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-          ctx.lineWidth = isHighlighted ? 1.65 : 1.0;
-          ctx.beginPath();
-          ctx.moveTo(x0, y0);
-          ctx.bezierCurveTo(x1, y1, x2, y2, x3, y3);
-          ctx.stroke();
-
-          if (showPackets && !isDimmed) {
-            const speed = isHighlighted ? 0.0011 : 0.00072;
-            const pulseU = ((tMs * speed) + aIdx * 0.27 + b * 0.23) % 1;
-            const pt = cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, pulseU);
-            const pAlpha = Math.sin(pulseU * Math.PI) * (isHighlighted ? 0.98 : 0.82) * beamStrength;
-
-            ctx.fillStyle = `rgba(${rgb}, ${(pAlpha * 0.34).toFixed(3)})`;
+            const alpha = (isHighlighted ? 0.52 : (isDimmed ? 0.04 : 0.24)) * beamStrength;
+            ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = isHighlighted ? 1.5 : 0.95;
             ctx.beginPath();
-            ctx.arc(pt.x, pt.y, isHighlighted ? 5.6 : 4.1, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.moveTo(x0, y0);
+            ctx.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+            ctx.stroke();
 
-            ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, pAlpha).toFixed(3)})`;
-            ctx.beginPath();
-            ctx.arc(pt.x, pt.y, isHighlighted ? 2.4 : 1.8, 0, Math.PI * 2);
-            ctx.fill();
+            if (showPackets && !isDimmed) {
+              const pulseU = ((tMs * 0.00085) + aIdx * 0.27 + b * 0.35) % 1;
+              const pt = cubicPoint(x0, y0, x1, y1, x2, y2, x3, y3, pulseU);
+              const pAlpha = Math.sin(pulseU * Math.PI) * 0.85 * beamStrength;
+              ctx.fillStyle = `rgba(${rgb}, ${pAlpha.toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, 2.0, 0, Math.PI * 2);
+              ctx.fill();
+            }
           }
         }
       });
+
+      // Render Cross-Attention Head Nodes on top of ribbons (desktop)
+      if (!mobile && headNodes.length > 0) {
+        // Subtle vertical spine connecting the 4 attention heads
+        ctx.strokeStyle = `rgba(${pal.guide}, ${(0.14 * beamStrength).toFixed(3)})`;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(headNodes[0].x, headNodes[0].y);
+        for (let h = 1; h < headNodes.length; h++) {
+          ctx.lineTo(headNodes[h].x, headNodes[h].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        headNodes.forEach((head, h) => {
+          const isHeadFocused = focus !== -1 && (focus % headNodes.length) === h;
+          const pulse = 0.5 + 0.5 * Math.sin(tMs * 0.0042 + h * 1.4);
+          const haloR = isHeadFocused ? 13 : (7.5 + pulse * 3.5);
+          const haloAlpha = (isHeadFocused ? 0.34 : 0.16) * beamStrength;
+
+          ctx.fillStyle = `rgba(${head.rgb}, ${haloAlpha.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(head.x, head.y, haloR, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = `rgb(${pal.bridgeBg})`;
+          ctx.beginPath();
+          ctx.arc(head.x, head.y, isHeadFocused ? 5.2 : 4.2, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.strokeStyle = `rgba(${head.rgb}, ${Math.min(1, (isHeadFocused ? 0.95 : 0.72) * beamStrength + 0.15).toFixed(3)})`;
+          ctx.lineWidth = isHeadFocused ? 2 : 1.5;
+          ctx.stroke();
+
+          ctx.fillStyle = `rgba(${head.rgb}, ${(isHeadFocused ? 1 : 0.85).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(head.x, head.y, isHeadFocused ? 2.1 : 1.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+
+      ctx.restore();
+    }
+
+    function drawConstellationMesh(pal, tVal, focus) {
+      // Delicate synaptic filaments emerge mid-denoising (0.16 < t < 0.82)
+      const meshStrength = Math.sin(Math.max(0, Math.min(1, (tVal - 0.14) / 0.72)) * Math.PI);
+      if (meshStrength <= 0.04 || particles.length < 10) return;
+
+      ctx.save();
+      ctx.lineWidth = 0.75;
+      const step = 3;
+      const maxDistSq = 28 * 28;
+
+      for (let i = 0; i < particles.length; i += step) {
+        const a = particles[i];
+        const rgb = gradientColorAt(pal, a.normX);
+        const boost = focus === -1 ? 1 : (focus === a.sliceIdx ? 1.35 : 0.2);
+
+        for (let k = 1; k <= 4; k++) {
+          const b = particles[(i + k * 7) % particles.length];
+          const dx = a.x - b.x;
+          const dy = a.y - b.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < maxDistSq && d2 > 9) {
+            const closeness = 1 - Math.sqrt(d2) / 28;
+            const alpha = closeness * meshStrength * (pal.isDark ? 0.24 : 0.18) * boost;
+            ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            ctx.stroke();
+          }
+        }
+      }
       ctx.restore();
     }
 
     function drawFrame(now) {
+      rafId = null;
+      const rawDt = lastTimestamp ? (now - lastTimestamp) : 16;
+      const dt = Math.min(48, Math.max(0, rawDt));
       lastTimestamp = now;
+
       ctx.clearRect(0, 0, width, height);
       const pal = getPalette();
+      const box = getDiffusionBox();
 
-      if (phaseStart === 0 && (phase === 'context' || phase === 'attention' || phase === 'denoising')) {
-        phaseStart = now;
-      }
+      const canAdvanceClock = !paused && !document.hidden && isInViewport;
+      let beamStrength = 0.45;
+      let activeSweepIdx = -1;
 
-      let beamStrength = 0.4;
-      let showPackets = true;
-
-      if (!paused) {
-        if (phase === 'context') {
-          const elapsed = Math.max(0, now - phaseStart);
+      if (canAdvanceClock) {
+        if (phase === 'waiting') {
           currentT = 1.0;
-          beamStrength = 0.35 + Math.min(0.65, elapsed / 680);
+          beamStrength = 0.28;
+          setPhaseLabel('Noise Ready');
+          setCycleProgress(0);
+        } else if (phase === 'context') {
+          phaseElapsed += dt;
+          currentT = 1.0;
+          beamStrength = 0.35 + Math.min(0.65, phaseElapsed / TIMING.context);
           updateTReadout(1.0);
-          if (elapsed >= 680) {
+          setPhaseLabel('Tokenizing');
+          setCycleProgress(0);
+          if (phaseElapsed >= TIMING.context) {
             phase = 'attention';
-            phaseStart = now;
+            phaseElapsed = 0;
             measureTokenAnchors();
           }
         } else if (phase === 'attention') {
-          const elapsed = Math.max(0, now - phaseStart);
-          const p = Math.min(1, elapsed / 550);
+          phaseElapsed += dt;
+          const p = Math.min(1, phaseElapsed / TIMING.attention);
           currentT = 1.0 - p * 0.06;
           beamStrength = 1.0;
+          if (tokenAnchors.length > 0) {
+            activeSweepIdx = Math.min(tokenAnchors.length - 1, Math.floor(p * tokenAnchors.length));
+          }
           updateTReadout(currentT);
-          if (elapsed >= 550) {
+          setPhaseLabel('Cross-Attending');
+          setCycleProgress(0);
+          if (phaseElapsed >= TIMING.attention) {
             phase = 'denoising';
-            phaseStart = now;
+            phaseElapsed = 0;
           }
         } else if (phase === 'denoising') {
-          // Slow, smooth 3.3s reverse diffusion from Gaussian noise -> predicted word
-          const elapsed = Math.max(0, now - phaseStart);
-          const prog = Math.min(1, elapsed / 3300);
+          phaseElapsed += dt;
+          const prog = Math.min(1, phaseElapsed / TIMING.denoising);
+          // Smooth S-curve reverse diffusion schedule
           const eased = 0.5 - 0.5 * Math.cos(prog * Math.PI);
           currentT = Math.max(0, 0.94 * (1 - eased));
-          beamStrength = 1.0 - prog * 0.55;
+          beamStrength = 1.0 - prog * 0.48;
+          const stepNum = Math.min(50, Math.max(1, Math.round(prog * 50)));
+          setPhaseLabel(`Denoising ${String(stepNum).padStart(2, '0')}/50`);
           updateTReadout(currentT);
+          setCycleProgress(0);
           if (prog >= 1) {
             currentT = 0;
             phase = 'ambient';
+            phaseElapsed = 0;
+            holdElapsed = 0;
+            shimmerProgress = 0;
             updateTReadout(0);
+            setPhaseLabel('Crystallized');
+          }
+        } else if (phase === 'ambient') {
+          currentT = 0;
+          if (shimmerProgress <= 1.2) {
+            shimmerProgress += dt / 900;
+          }
+          beamStrength = (hoveredContextIdx !== -1 || lockedContextIdx !== -1) ? 1.0 : 0.44;
+          setPhaseLabel('Crystallized');
+
+          const inputFocused = document.activeElement === promptInput;
+          const userInteracting = isHoveringStudio || inputFocused || lockedContextIdx !== -1 || isCustomWord;
+          if (!userInteracting) {
+            holdElapsed += dt;
+            setCycleProgress(holdElapsed / TIMING.hold);
+            if (holdElapsed >= TIMING.hold) {
+              phase = 'dissolve';
+              phaseElapsed = 0;
+              setCycleProgress(0);
+              setPhaseLabel('Re-noising');
+            }
+          } else {
+            setCycleProgress(0);
+          }
+        } else if (phase === 'dissolve') {
+          phaseElapsed += dt;
+          const prog = Math.min(1, phaseElapsed / TIMING.dissolve);
+          const eased = prog * prog * (3 - 2 * prog);
+          currentT = eased;
+          beamStrength = 0.44 * (1 - eased * 0.55);
+          updateTReadout(currentT);
+          setPhaseLabel('Latent Morph');
+          if (prog >= 1) {
+            const curIdx = PHRASE_ORDER.indexOf(activePhraseId);
+            const nextId = PHRASE_ORDER[(curIdx + 1) % PHRASE_ORDER.length];
+            startPhraseCompletion(nextId, null, { morph: true });
           }
         } else if (phase === 'manual') {
-          beamStrength = 0.32 + Math.sin(Math.min(1, Math.max(0, currentT)) * Math.PI) * 0.68;
-        } else {
-          currentT = 0;
-          beamStrength = (hoveredContextIdx !== -1 || lockedContextIdx !== -1) ? 1.0 : 0.32;
+          beamStrength = 0.36 + Math.sin(Math.min(1, Math.max(0, currentT)) * Math.PI) * 0.64;
+          setCycleProgress(0);
+          setPhaseLabel(currentT <= 0.02 ? 'Crystallized' : (currentT >= 0.98 ? 'Pure Noise' : 'Scrubbing'));
         }
       }
 
+      updateChipAttentionUI(now, activeSweepIdx);
+
+      // Subtle ambient radial halo behind the diffusion manifold
+      const haloGrad = ctx.createRadialGradient(box.cx, box.cy, 12, box.cx, box.cy, (box.maxX - box.minX) * 0.58);
+      const haloAlpha = pal.isDark ? (0.075 + (1 - currentT) * 0.045) : (0.045 + (1 - currentT) * 0.025);
+      haloGrad.addColorStop(0, `rgba(${pal.c[0]}, ${haloAlpha.toFixed(3)})`);
+      haloGrad.addColorStop(0.55, `rgba(${pal.c[1]}, ${(haloAlpha * 0.45).toFixed(3)})`);
+      haloGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = haloGrad;
+      ctx.fillRect(box.minX - 40, 0, width - (box.minX - 40), height);
+
+      // Subtle dashed zone divider on desktop
       if (!isMobileStage()) {
         ctx.save();
         ctx.strokeStyle = `rgba(${pal.guide}, 0.14)`;
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 6]);
         ctx.beginPath();
-        ctx.moveTo(width * 0.43, 28);
-        ctx.lineTo(width * 0.43, height - 14);
+        ctx.moveTo(width * 0.415, 28);
+        ctx.lineTo(width * 0.415, height - 14);
         ctx.stroke();
         ctx.restore();
       }
 
+      // 2D Denoising Score Vector Field
+      drawScoreVectorField(pal, now, currentT);
+
       const cleanProgress = 1 - currentT;
 
       // Subtle crisp ghost watermark as letters finish crystallizing
-      if (cleanProgress > 0.82 && textRenderMeta.word) {
-        const ghostAlpha = ((cleanProgress - 0.82) / 0.18) * 0.085;
+      if (cleanProgress > 0.84 && textRenderMeta.word) {
+        const ghostAlpha = ((cleanProgress - 0.84) / 0.16) * (pal.isDark ? 0.095 : 0.07);
         ctx.save();
         ctx.font = textRenderMeta.font;
         ctx.textAlign = 'left';
@@ -1623,55 +2148,127 @@
         ctx.restore();
       }
 
+      // Update particle kinematics with spring-damped interactive offsets
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
         const localT = currentT <= 0.001
           ? 0
-          : (currentT >= 0.999 ? 1 : Math.max(0, Math.min(1, (currentT + p.stagger - 0.08) / 0.92)));
+          : (currentT >= 0.999 ? 1 : Math.max(0, Math.min(1, (currentT + p.stagger - 0.1) / 0.9)));
 
         const swirl = Math.sin(localT * Math.PI) * p.swirl;
-        const jitterAmp = localT * 4.5 + (localT === 0 ? 0.32 : 0);
-        const jitterX = Math.sin(now * (localT > 0.1 ? 0.008 : 0.0018) + i * 1.9) * jitterAmp;
-        const jitterY = Math.cos(now * (localT > 0.1 ? 0.007 : 0.0015) + i * 2.3) * jitterAmp;
+        const jitterAmp = localT * 5.2 + (localT === 0 ? 0.55 : 0);
+        const jitterX = Math.sin(now * (localT > 0.1 ? 0.0075 : 0.0022) + p.phaseSeed) * jitterAmp;
+        const jitterY = Math.cos(now * (localT > 0.1 ? 0.0068 : 0.0019) + p.phaseSeed * 1.3) * jitterAmp;
 
-        let targetX = p.tx + (p.noiseX - p.tx) * localT + swirl + jitterX;
-        let targetY = p.ty + (p.noiseY - p.ty) * localT - swirl * 0.55 + jitterY;
+        let baseX = p.tx + (p.noiseX - p.tx) * localT + swirl + jitterX;
+        let baseY = p.ty + (p.noiseY - p.ty) * localT - swirl * 0.58 + jitterY;
 
-        // Interactive dust-ripple when hovering over the denoised word
+        // Cursor gentle vortex + magnetic repulsion impulse
         if (mouse.active) {
-          const dx = targetX - mouse.x;
-          const dy = targetY - mouse.y;
+          const dx = (baseX + p.ox) - mouse.x;
+          const dy = (baseY + p.oy) - mouse.y;
           const dist = Math.hypot(dx, dy);
-          if (dist > 1 && dist < 72) {
-            const push = (1 - dist / 72) * 26;
-            targetX += (dx / dist) * push;
-            targetY += (dy / dist) * push;
+          if (dist > 1 && dist < 84) {
+            const factor = (1 - dist / 84);
+            const push = factor * 2.4;
+            const nx = dx / dist;
+            const ny = dy / dist;
+            // Radial push + subtle tangential swirl
+            p.ovx += (nx * push - ny * push * 0.35);
+            p.ovy += (ny * push + nx * push * 0.35);
           }
         }
 
+        // Spring-damped return of interactive shock/cursor offsets to 0
+        if (!paused) {
+          p.ovx += -p.ox * 0.11;
+          p.ovy += -p.oy * 0.11;
+          p.ovx *= 0.82;
+          p.ovy *= 0.82;
+          p.ox += p.ovx;
+          p.oy += p.ovy;
+          if (Math.abs(p.ox) < 0.02 && Math.abs(p.ovx) < 0.02) { p.ox = 0; p.ovx = 0; }
+          if (Math.abs(p.oy) < 0.02 && Math.abs(p.ovy) < 0.02) { p.oy = 0; p.ovy = 0; }
+        }
+
+        const targetX = baseX + p.ox;
+        const targetY = baseY + p.oy;
+        const prevX = p.x;
+        const prevY = p.y;
+
         if (phase === 'ambient' && !paused) {
-          p.x += (targetX - p.x) * 0.22;
-          p.y += (targetY - p.y) * 0.22;
+          p.x += (targetX - p.x) * 0.28;
+          p.y += (targetY - p.y) * 0.28;
         } else {
-          if (!paused && (phase === 'denoising' || phase === 'manual') && localT > 0.04 && localT < 0.96) {
-            p.trail.push({ x: p.x, y: p.y });
-            if (p.trail.length > 5) p.trail.shift();
-          } else if (p.trail.length > 0) {
-            p.trail.shift();
-          }
           p.x = targetX;
           p.y = targetY;
         }
+
+        const speed = Math.hypot(p.x - prevX, p.y - prevY);
+        const wantsTrail = !paused && (
+          ((phase === 'denoising' || phase === 'dissolve' || phase === 'manual') && localT > 0.03 && localT < 0.97) ||
+          speed > 2.2
+        );
+
+        if (wantsTrail) {
+          p.trail.push({ x: prevX, y: prevY });
+          if (p.trail.length > 6) p.trail.shift();
+        } else if (p.trail.length > 0) {
+          // Always decay trails cleanly in every phase (fixes frozen trail artifacts!)
+          p.trail.shift();
+        }
       }
 
-      drawCrossAttentionBeams(pal, now, beamStrength, showPackets && !paused);
+      // Multi-head Cross-Attention Bridge + Beams
+      drawCrossAttentionBridge(pal, now, beamStrength, !paused, activeSweepIdx);
 
-      const focus = hoveredContextIdx !== -1 ? hoveredContextIdx : lockedContextIdx;
+      // Mid-denoising synaptic constellation filaments
+      const focus = hoveredContextIdx !== -1
+        ? hoveredContextIdx
+        : (lockedContextIdx !== -1 ? lockedContextIdx : activeSweepIdx);
+      drawConstellationMesh(pal, currentT, focus);
+
+      // Shockwave expanding ripple rings
+      if (shockwaves.length > 0) {
+        ctx.save();
+        for (let s = shockwaves.length - 1; s >= 0; s--) {
+          const sw = shockwaves[s];
+          sw.radius += (dt * 0.28);
+          sw.alpha = Math.max(0, 1 - sw.radius / sw.maxRadius);
+          if (sw.alpha <= 0.01) {
+            shockwaves.splice(s, 1);
+            continue;
+          }
+          ctx.strokeStyle = `rgba(${pal.c[0]}, ${(sw.alpha * 0.45).toFixed(3)})`;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(${pal.c[2]}, ${(sw.alpha * 0.25).toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(sw.x, sw.y, sw.radius * 0.68, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Render particles + comet trails + crystallization shimmer wave
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
         const rgb = gradientColorAt(pal, p.normX);
         const isFocused = focus === p.sliceIdx;
-        const boost = focus === -1 ? 1 : (isFocused ? 1.35 : 0.24);
+        const boost = focus === -1 ? 1 : (isFocused ? 1.38 : 0.22);
+
+        // Shimmer wave highlight right after crystallization
+        let shimmerBoost = 0;
+        if (shimmerProgress <= 1.15) {
+          const distFromWave = Math.abs(p.normX - shimmerProgress);
+          if (distFromWave < 0.16) {
+            shimmerBoost = (1 - distFromWave / 0.16);
+          }
+        }
 
         if (p.trail.length > 1) {
           ctx.beginPath();
@@ -1681,87 +2278,181 @@
             else ctx.lineTo(pt.x, pt.y);
           }
           ctx.lineTo(p.x, p.y);
-          ctx.strokeStyle = `rgba(${rgb}, ${(0.34 * boost).toFixed(3)})`;
+          ctx.strokeStyle = `rgba(${rgb}, ${(0.36 * boost).toFixed(3)})`;
           ctx.lineWidth = p.r * 0.85;
           ctx.lineCap = 'round';
           ctx.stroke();
         }
 
-        if (cleanProgress > 0.25 || isFocused) {
-          ctx.fillStyle = `rgba(${rgb}, ${Math.min(0.42, (0.12 + cleanProgress * 0.14) * boost).toFixed(3)})`;
+        if (cleanProgress > 0.22 || isFocused || shimmerBoost > 0.05) {
+          const glowAlpha = Math.min(
+            0.52,
+            (0.11 + cleanProgress * 0.14 + shimmerBoost * 0.28) * boost
+          );
+          const glowRad = p.r * ((isFocused && focus !== -1 ? 2.45 : 1.75) + shimmerBoost * 1.15);
+          ctx.fillStyle = `rgba(${rgb}, ${glowAlpha.toFixed(3)})`;
           ctx.beginPath();
-          ctx.arc(p.x, p.y, p.r * (isFocused && focus !== -1 ? 2.4 : 1.75), 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, glowRad, 0, Math.PI * 2);
           ctx.fill();
         }
 
-        ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, (0.58 + cleanProgress * 0.38) * boost).toFixed(3)})`;
+        const coreAlpha = Math.min(1, (0.58 + cleanProgress * 0.4 + shimmerBoost * 0.25) * boost);
+        ctx.fillStyle = shimmerBoost > 0.45 && pal.isDark
+          ? `rgba(255, 255, 255, ${(0.55 + shimmerBoost * 0.45).toFixed(3)})`
+          : `rgba(${rgb}, ${coreAlpha.toFixed(3)})`;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, p.r + shimmerBoost * 0.55, 0, Math.PI * 2);
         ctx.fill();
       }
 
+      // Subtle interactive latent probe ring under cursor inside diffusion box
+      if (mouse.active && mouse.x >= box.minX - 18) {
+        ctx.save();
+        ctx.strokeStyle = `rgba(${pal.c[0]}, ${pal.isDark ? 0.34 : 0.26})`;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.arc(mouse.x, mouse.y, 26, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (!paused) {
-        requestAnimationFrame(drawFrame);
+        rafId = requestAnimationFrame(drawFrame);
       }
     }
 
     resizeCanvas();
 
     function bootStudio() {
-      sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+      sampleTargetWordParticles(activeTargetWord, activeContextWords.length, false);
       if (paused) {
         if (pauseLabel) pauseLabel.textContent = 'Play';
         pauseBtn?.setAttribute('aria-pressed', 'true');
+        hybridStudio?.classList.add('is-paused');
         renderContextPrompt(activeContextWords, true);
         currentT = 0;
+        phase = 'ambient';
+        hasStartedIntro = true;
         updateTReadout(0);
-        drawFrame(0);
+        setPhaseLabel('Reduced Motion');
+        drawFrame(performance.now());
+        return;
+      }
+
+      // Render context tokens softly ready; wait until studio enters viewport to trigger first decode!
+      phase = 'waiting';
+      currentT = 1.0;
+      updateTReadout(1.0);
+      setPhaseLabel('Noise Ready');
+
+      const triggerIfVisible = () => {
+        if (!hasStartedIntro && !paused) {
+          isInViewport = true;
+          startPhraseCompletion('intro', null, { morph: false });
+        }
+      };
+
+      if ('IntersectionObserver' in window && hybridStudio) {
+        const studioObserver = new IntersectionObserver(
+          (entries) => {
+            const entry = entries[0];
+            if (!entry) return;
+            isInViewport = entry.isIntersecting;
+            if (isInViewport) {
+              if (!hasStartedIntro && !paused) {
+                startPhraseCompletion('intro', null, { morph: false });
+              } else {
+                ensureLoop();
+              }
+            }
+          },
+          { threshold: 0.18 }
+        );
+        studioObserver.observe(hybridStudio);
+
+        // Also check synchronous initial visibility (e.g. tall screen or reload scrolled to studio)
+        const r = hybridStudio.getBoundingClientRect();
+        const visiblePx = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+        if (visiblePx > r.height * 0.18) {
+          triggerIfVisible();
+        } else {
+          // Render initial live noise frame while waiting for scroll
+          ensureLoop();
+        }
       } else {
-        startPhraseCompletion('intro');
-        requestAnimationFrame(drawFrame);
+        triggerIfVisible();
       }
     }
 
     bootStudio();
+
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(() => {
-        sampleTargetWordParticles(activeTargetWord, activeContextWords.length);
+        refreshTargetsInPlace();
         measureTokenAnchors();
-        if (paused) drawFrame(lastTimestamp);
+        if (paused) drawFrame(performance.now());
       });
     }
 
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !paused) {
+        lastTimestamp = performance.now();
+        ensureLoop();
+      }
+    });
+
     window.addEventListener('resize', () => {
       resizeCanvas();
-      if (paused) drawFrame(lastTimestamp);
+      if (paused) drawFrame(performance.now());
     });
+
+    if (hybridStudio) {
+      hybridStudio.addEventListener('mouseenter', () => {
+        isHoveringStudio = true;
+      });
+      hybridStudio.addEventListener('mouseleave', () => {
+        isHoveringStudio = false;
+      });
+    }
 
     if (hybridStage) {
       hybridStage.addEventListener('mousemove', (e) => {
         const rect = latentCanvas.getBoundingClientRect();
-        mouse.x = e.clientX - rect.left;
-        mouse.y = e.clientY - rect.top;
+        const nx = e.clientX - rect.left;
+        const ny = e.clientY - rect.top;
+        mouse.vx = nx - mouse.x;
+        mouse.vy = ny - mouse.y;
+        mouse.x = nx;
+        mouse.y = ny;
         mouse.active = true;
       });
       hybridStage.addEventListener('mouseleave', () => {
         mouse.active = false;
+      });
+      hybridStage.addEventListener('click', (e) => {
+        if (e.target.closest('.token-chip')) return;
+        const rect = latentCanvas.getBoundingClientRect();
+        spawnNoiseShockwave(e.clientX - rect.left, e.clientY - rect.top);
       });
     }
 
     if (tSlider) {
       tSlider.addEventListener('input', () => {
         const tVal = Number(tSlider.value) / 100;
+        hasStartedIntro = true;
         currentT = tVal;
         phase = 'manual';
         updateTReadout(tVal);
-        if (paused) drawFrame(lastTimestamp);
+        setCycleProgress(0);
+        if (paused) drawFrame(performance.now());
       });
     }
 
     phraseBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         if (promptInput) promptInput.value = '';
-        startPhraseCompletion(btn.dataset.phraseId);
+        startPhraseCompletion(btn.dataset.phraseId, null, { morph: hasStartedIntro });
       });
     });
 
@@ -1769,27 +2460,28 @@
       promptForm.addEventListener('submit', (e) => {
         e.preventDefault();
         const val = promptInput.value.trim();
-        if (val) startPhraseCompletion('custom', val);
-        else startPhraseCompletion(activePhraseId);
+        if (val) startPhraseCompletion('custom', val, { morph: false });
+        else startPhraseCompletion(activePhraseId, null, { morph: false });
       });
     }
 
     if (denoiseBtn) {
       denoiseBtn.addEventListener('click', () => {
         const val = promptInput?.value.trim();
-        if (val) startPhraseCompletion('custom', val);
-        else startPhraseCompletion(activePhraseId);
+        if (val) startPhraseCompletion('custom', val, { morph: false });
+        else startPhraseCompletion(activePhraseId, null, { morph: false });
       });
     }
 
     if (pauseBtn) {
       pauseBtn.addEventListener('click', () => {
-        paused = !paused;
-        if (pauseLabel) pauseLabel.textContent = paused ? 'Play' : 'Pause';
-        pauseBtn.setAttribute('aria-pressed', String(paused));
-        if (!paused) {
-          requestAnimationFrame(drawFrame);
-        }
+        setPausedState(!paused);
+      });
+    }
+
+    if (themeToggleBtn) {
+      themeToggleBtn.addEventListener('click', () => {
+        if (paused) drawFrame(performance.now());
       });
     }
   }
