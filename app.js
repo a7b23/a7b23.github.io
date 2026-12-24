@@ -1106,18 +1106,24 @@
     const ctx = latentCanvas.getContext('2d');
     const offscreen = document.createElement('canvas');
     const offCtx = offscreen.getContext('2d');
-    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     let width = 0;
     let height = 0;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
-    let paused = prefersReduced;
+    let paused = false;
     let rafId = null;
-    let isInViewport = false;
     let hasStartedIntro = false;
     let isHoveringStudio = false;
     let isCustomWord = false;
     let mouse = { x: -9999, y: -9999, vx: 0, vy: 0, active: false };
+
+    function isStudioVisible() {
+      if (!hybridStudio) return true;
+      const r = hybridStudio.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return false;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      return r.bottom > 20 && r.top < vh - 20;
+    }
 
     const PHRASE_ORDER = ['intro', 'deepmind', 'gemini', 'nanobanana', 'neon'];
     const PHRASES = {
@@ -1609,7 +1615,7 @@
 
     function ensureLoop() {
       if (rafId === null && !paused) {
-        lastTimestamp = performance.now();
+        lastTimestamp = 0;
         rafId = requestAnimationFrame(drawFrame);
       }
     }
@@ -2008,16 +2014,21 @@
       const pal = getPalette();
       const box = getDiffusionBox();
 
-      const canAdvanceClock = !paused && !document.hidden && isInViewport;
+      const visibleNow = isStudioVisible();
+      const canAdvanceClock = !paused && !document.hidden;
       let beamStrength = 0.45;
       let activeSweepIdx = -1;
 
       if (canAdvanceClock) {
         if (phase === 'waiting') {
-          currentT = 1.0;
-          beamStrength = 0.28;
-          setPhaseLabel('Noise Ready');
-          setCycleProgress(0);
+          if (visibleNow) {
+            startPhraseCompletion('intro', null, { morph: false });
+          } else {
+            currentT = 1.0;
+            beamStrength = 0.28;
+            setPhaseLabel('Noise Ready');
+            setCycleProgress(0);
+          }
         } else if (phase === 'context') {
           phaseElapsed += dt;
           currentT = 1.0;
@@ -2075,7 +2086,7 @@
 
           const inputFocused = document.activeElement === promptInput;
           const userInteracting = isHoveringStudio || inputFocused || lockedContextIdx !== -1 || isCustomWord;
-          if (!userInteracting) {
+          if (visibleNow && !userInteracting) {
             holdElapsed += dt;
             setCycleProgress(holdElapsed / TIMING.hold);
             if (holdElapsed >= TIMING.hold) {
@@ -2326,29 +2337,13 @@
 
     function bootStudio() {
       sampleTargetWordParticles(activeTargetWord, activeContextWords.length, false);
-      if (paused) {
-        if (pauseLabel) pauseLabel.textContent = 'Play';
-        pauseBtn?.setAttribute('aria-pressed', 'true');
-        hybridStudio?.classList.add('is-paused');
-        renderContextPrompt(activeContextWords, true);
-        currentT = 0;
-        phase = 'ambient';
-        hasStartedIntro = true;
-        updateTReadout(0);
-        setPhaseLabel('Reduced Motion');
-        drawFrame(performance.now());
-        return;
-      }
-
-      // Render context tokens softly ready; wait until studio enters viewport to trigger first decode!
       phase = 'waiting';
       currentT = 1.0;
       updateTReadout(1.0);
       setPhaseLabel('Noise Ready');
 
       const triggerIfVisible = () => {
-        if (!hasStartedIntro && !paused) {
-          isInViewport = true;
+        if (!hasStartedIntro && !paused && isStudioVisible()) {
           startPhraseCompletion('intro', null, { morph: false });
         }
       };
@@ -2357,9 +2352,7 @@
         const studioObserver = new IntersectionObserver(
           (entries) => {
             const entry = entries[0];
-            if (!entry) return;
-            isInViewport = entry.isIntersecting;
-            if (isInViewport) {
+            if (entry && entry.isIntersecting) {
               if (!hasStartedIntro && !paused) {
                 startPhraseCompletion('intro', null, { morph: false });
               } else {
@@ -2367,21 +2360,17 @@
               }
             }
           },
-          { threshold: 0.18 }
+          { threshold: 0.02 }
         );
         studioObserver.observe(hybridStudio);
+      }
 
-        // Also check synchronous initial visibility (e.g. tall screen or reload scrolled to studio)
-        const r = hybridStudio.getBoundingClientRect();
-        const visiblePx = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
-        if (visiblePx > r.height * 0.18) {
-          triggerIfVisible();
-        } else {
-          // Render initial live noise frame while waiting for scroll
-          ensureLoop();
-        }
+      window.addEventListener('scroll', triggerIfVisible, { passive: true });
+
+      if (isStudioVisible()) {
+        startPhraseCompletion('intro', null, { morph: false });
       } else {
-        triggerIfVisible();
+        ensureLoop();
       }
     }
 
@@ -2397,7 +2386,7 @@
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && !paused) {
-        lastTimestamp = performance.now();
+        lastTimestamp = 0;
         ensureLoop();
       }
     });
